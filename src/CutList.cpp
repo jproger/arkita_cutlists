@@ -1,0 +1,381 @@
+#include "CutList.h"
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <tuple>
+
+namespace cutlists {
+namespace {
+using Point = std::array<double, 3>;
+using Basis = std::array<Point, 3>;
+using Records = QList<QJsonObject>;
+constexpr Basis identity{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+constexpr double tolerance = 1e-7; // Metres. Used for coincident corners.
+
+double dot(const Point &a, const Point &b) {
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+Basis appendTransform(const Basis &parent, const QJsonArray &matrix) {
+    if (matrix.size() != 16)
+        throw std::runtime_error("invalid_transform");
+    Basis basis{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k)
+                basis[i][j] += parent[k][j] * matrix[i*4+k].toDouble();
+    return basis;
+}
+
+QString field(const QJsonObject &record, const char *key) {
+    return record.value(QLatin1StringView(key)).toString();
+}
+
+struct Box {
+    QHash<QString, Point> vertices;
+    QHash<QString, QJsonObject> edges;
+    QHash<QString, QJsonArray> loops;
+    Records faces;
+    bool curved = false;
+
+    bool read(const QJsonObject &record) {
+        const auto kind = field(record, "kind");
+        const auto id = field(record, "id");
+        if (kind == "vertex") {
+            const auto p = record.value("position").toArray();
+            if (p.size() != 3)
+                throw std::runtime_error("invalid_vertex");
+            vertices.insert(id, {p[0].toDouble(), p[1].toDouble(), p[2].toDouble()});
+        } else if (kind == "edge") {
+            edges.insert(id, record);
+        } else if (kind == "loop") {
+            loops.insert(id, record.value("edges").toArray());
+        } else if (kind == "face") {
+            faces.append(record);
+        } else if (kind == "curve") {
+            curved = true;
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    bool empty() const { return vertices.isEmpty() && edges.isEmpty() && faces.isEmpty(); }
+
+    std::optional<std::array<qint64, 3>> dimensions(const Basis &basis) const {
+        if (curved || vertices.size() != 8 || edges.size() != 12 || faces.size() != 6 || loops.size() != 6)
+            return {};
+        auto low = vertices.constBegin().value();
+        auto high = low;
+        for (const auto &point : vertices)
+            for (int i = 0; i < 3; ++i) {
+                low[i] = std::min(low[i], point[i]);
+                high[i] = std::max(high[i], point[i]);
+            }
+        QHash<QString, unsigned> corners;
+        QSet<unsigned> usedCorners;
+        for (auto it = vertices.constBegin(); it != vertices.constEnd(); ++it) {
+            unsigned corner = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (high[i] - low[i] <= 2 * tolerance)
+                    return {};
+                if (std::abs(it.value()[i] - high[i]) <= tolerance)
+                    corner |= 1u << i;
+                else if (std::abs(it.value()[i] - low[i]) > tolerance)
+                    return {};
+            }
+            corners.insert(it.key(), corner);
+            usedCorners.insert(corner);
+        }
+        if (usedCorners.size() != 8)
+            return {};
+        QSet<unsigned> sides;
+        QHash<QString, int> edgeUses;
+        for (const auto &face : faces) {
+            const auto loop = loops.value(field(face, "outerLoopId"));
+            if (loop.size() != 4 || !face.value("innerLoopIds").toArray().isEmpty())
+                return {};
+            unsigned mask = 0;
+            QString first, previous;
+            for (const auto &use : loop) {
+                const auto edgeId = field(use.toObject(), "edgeId");
+                const auto edge = edges.value(edgeId);
+                auto start = field(edge, "startVertexId"), end = field(edge, "endVertexId");
+                if (use.toObject().value("reversed").toBool())
+                    std::swap(start, end);
+                if (!corners.contains(start) || !corners.contains(end) ||
+                    (!previous.isEmpty() && previous != start) ||
+                    std::popcount(corners.value(start) ^ corners.value(end)) != 1)
+                    return {};
+                if (first.isEmpty())
+                    first = start;
+                previous = end;
+                mask |= 1u << corners.value(start);
+                ++edgeUses[edgeId];
+            }
+            constexpr std::array<unsigned, 6> sideMasks{0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0};
+            if (previous != first || std::ranges::find(sideMasks, mask) == sideMasks.end())
+                return {};
+            sides.insert(mask);
+        }
+        if (sides.size() != 6 || edgeUses.size() != 12 ||
+            std::ranges::any_of(edgeUses, [](int uses) { return uses != 2; }))
+            return {};
+
+        Point scale{};
+        for (int i = 0; i < 3; ++i) {
+            scale[i] = std::sqrt(dot(basis[i], basis[i]));
+            if (!std::isfinite(scale[i]) || scale[i] <= 0)
+                return {};
+            for (int j = 0; j < i; ++j)
+                if (std::abs(dot(basis[i], basis[j]) / scale[i] / scale[j]) > 1e-8)
+                    return {};
+        }
+        Point size{};
+        for (int i = 0; i < 3; ++i) {
+            size[i] = (high[i] - low[i]) * scale[i] * 100000.;
+            if (!std::isfinite(size[i]) || size[i] < .5 || size[i] >= double(std::numeric_limits<qint64>::max()))
+                return {};
+        }
+        std::ranges::sort(size, std::greater{});
+        if (size[2] * 2 > size[1])
+            return {};
+        return std::array<qint64, 3>{std::llround(size[0]), std::llround(size[1]), std::llround(size[2])};
+    }
+};
+
+bool isOccurrence(const QJsonObject &item) {
+    const auto kind = field(item, "kind");
+    return kind == "componentInstance" || kind == "group";
+}
+
+QString pathText(const QStringList &path) {
+    return path.join('/');
+}
+
+class Reader {
+public:
+    Reader(const Inspect &inspect, bool french) : inspect_(inspect), french_(french) {}
+
+    Report run(const QStringList &selection) {
+        const auto roots = page("entities");
+        if (!context_.value("editPath").toArray().isEmpty())
+            throw std::runtime_error("edit_context");
+        const auto selected = QSet<QString>(selection.begin(), selection.end());
+        for (const auto &item : page("definitions"))
+            definitions_.insert(field(item, "id"), item);
+        for (const auto &item : page("materials"))
+            materials_.insert(field(item, "id"), field(item, "name"));
+        for (const auto &item : page("tags"))
+            if (!item.value("visible").toBool(true))
+                hiddenTags_.insert(field(item, "id"));
+        visit(roots, {}, identity, {}, {}, {}, selected);
+        for (auto &[key, row] : grouped_) {
+            // Excel retains at most 32,767 characters per cell. IDs contain no JSON escapes.
+            Row chunk{row.name, row.material, row.dimensions, {}};
+            qsizetype characters = 2;
+            for (const auto &path : row.paths) {
+                if (characters + path.size() + 3 > 32767) {
+                    report_.rows.push_back(std::move(chunk));
+                    chunk = Row{row.name, row.material, row.dimensions, {}};
+                    characters = 2;
+                }
+                chunk.paths.append(path);
+                characters += path.size() + 3;
+            }
+            report_.rows.push_back(std::move(chunk));
+        }
+        return std::move(report_);
+    }
+
+private:
+    Records page(const char *section, const QString &definition = {}) {
+        QJsonObject query{{"section", section}, {"limit", 64}};
+        if (!definition.isEmpty())
+            query.insert("definitionId", definition);
+        Records records;
+        while (true) {
+            if (!context_.isEmpty())
+                query.insert("context", context_);
+            const auto result = inspect_(query);
+            if (result.contains("error"))
+                throw std::runtime_error(field(result, "error").toStdString());
+            if (!result.value("context").isObject() || result.value("context").toObject().isEmpty() ||
+                !result.value("items").isArray() ||
+                (!context_.isEmpty() && context_ != result.value("context").toObject()))
+                throw std::runtime_error("invalid_model_reply");
+            context_ = result.value("context").toObject();
+            for (const auto &item : result.value("items").toArray())
+                records.append(item.toObject());
+            if (!result.contains("nextOffset"))
+                return records;
+            const auto offset = result.value("nextOffset").toInt(-1);
+            if (offset <= query.value("offset").toInt())
+                throw std::runtime_error("invalid_model_page");
+            query.insert("offset", offset);
+        }
+    }
+
+    void warn(const QString &name, const QStringList &path, const char *fr, const char *en) {
+        const auto message = QString::fromUtf8(french_ ? fr : en);
+        report_.warnings.append(path.isEmpty() ? message
+            : QStringLiteral("%1 [%2] — %3").arg(name, pathText(path), message));
+    }
+
+    void visit(const Records &records, const QStringList &path, const Basis &basis,
+               const QString &name, const QString &paint, QStringList ancestors,
+               const QSet<QString> &selected = {}) {
+        Box box;
+        QSet<QString> punched;
+        for (const auto &item : records)
+            if (const auto host = field(item, "punchHoleHostId"); !host.isEmpty())
+                punched.insert(host);
+
+        bool unsupported = false;
+        for (const auto &item : records) {
+            const auto id = field(item, "id");
+            if (!selected.isEmpty() && !selected.contains(id))
+                continue;
+            if (item.value("hidden").toBool() || item.value("dynamicHidden").toBool() ||
+                hiddenTags_.contains(field(item, "tagId"))) {
+                // Keep topological records intact. Visibility matters at occurrence level.
+                if (isOccurrence(item) || item.value("kind") == "imagePlacement")
+                    continue;
+            }
+            if (!isOccurrence(item)) {
+                if (!box.read(item) && item.value("kind") != "guidePoint" && item.value("kind") != "guideLine")
+                    unsupported = true;
+                continue;
+            }
+            auto childPath = path;
+            childPath.append(id);
+            if (++occurrences_ > 50000)
+                throw std::runtime_error("model_too_large");
+            const auto definition = field(item, "definitionId");
+            const auto definitionRecord = definitions_.value(definition);
+            auto childName = field(item, "name").trimmed();
+            if (childName.isEmpty())
+                childName = field(definitionRecord, "name").trimmed();
+            if (childName.isEmpty())
+                childName = id;
+            if (punched.contains(id) || item.contains("punchHoleHostId")) {
+                warn(childName, childPath, "Perçage d’occurrence à vérifier.", "Occurrence cutout needs review.");
+                continue;
+            }
+            if (path.size() >= 64 || ancestors.contains(definition) || definitionRecord.isEmpty() ||
+                !definitionRecord.value("dynamicAttributes").toArray().isEmpty() || item.contains("dynamicOptions") ||
+                definitionRecord.value("behavior").toObject().value("alwaysFaceCamera").toBool()) {
+                warn(childName, childPath, "Définition dynamique, manquante ou non prise en charge.",
+                     "Dynamic, missing or unsupported definition.");
+                continue;
+            }
+            if (!entities_.contains(definition))
+                entities_.insert(definition, page("entities", definition));
+            auto childAncestors = ancestors;
+            childAncestors.append(definition);
+            const auto material = field(item, "materialId");
+            visit(entities_.value(definition), childPath, appendTransform(basis, item.value("transform").toArray()),
+                  childName, material.isEmpty() ? paint : material, std::move(childAncestors));
+        }
+
+        if (path.isEmpty()) {
+            if (!box.empty() || unsupported)
+                warn({}, {}, "Les pièces non groupées à la racine sont ignorées.", "Ungrouped items at the root are skipped.");
+            return;
+        }
+        if (box.empty() && !unsupported)
+            return;
+        const auto dimensions = unsupported ? std::nullopt : box.dimensions(basis);
+        if (!dimensions) {
+            warn(name, path, "Géométrie directe sans panneau rectangulaire identifiable.",
+                 "Direct geometry has no identifiable rectangular panel.");
+            return;
+        }
+        QSet<QString> materialIds;
+        if (!paint.isEmpty())
+            materialIds.insert(paint);
+        bool hasUnassignedFace = false;
+        for (const auto &face : box.faces) {
+            const auto front = field(face, "frontMaterialId");
+            const auto back = field(face, "backMaterialId");
+            if (!front.isEmpty())
+                materialIds.insert(front);
+            else if (paint.isEmpty())
+                hasUnassignedFace = true;
+            if (!back.isEmpty())
+                materialIds.insert(back);
+        }
+        const auto materialId = materialIds.isEmpty() ? QString{} : *materialIds.constBegin();
+        const auto material = materials_.value(materialId);
+        if (materialIds.size() > 1 || (!materialIds.isEmpty() && (hasUnassignedFace || material.trimmed().isEmpty()))) {
+            warn(name, path, "Matériau mixte, partiel ou introuvable.", "Mixed, partial or missing material reference.");
+            return;
+        }
+        if (materialIds.isEmpty())
+            warn(name, path, "Aucun matériau assigné.", "No material assigned.");
+        const auto key = std::tuple{name, ancestors.last(), materialId, *dimensions};
+        auto &row = grouped_.try_emplace(key, Row{name, material, *dimensions, {}}).first->second;
+        row.paths.append(pathText(path));
+    }
+
+    const Inspect &inspect_;
+    bool french_;
+    QJsonObject context_;
+    QHash<QString, QJsonObject> definitions_;
+    QHash<QString, QString> materials_;
+    QHash<QString, Records> entities_;
+    QSet<QString> hiddenTags_;
+    qsizetype occurrences_ = 0;
+    std::map<std::tuple<QString, QString, QString, std::array<qint64, 3>>, Row> grouped_;
+    Report report_;
+};
+
+QString cell(QString value) {
+    const auto trimmed = value.trimmed();
+    if ((!trimmed.isEmpty() && QStringLiteral("=+-@＝＋－＠").contains(trimmed.front())) ||
+        value.startsWith('\t') || value.startsWith('\r') || value.startsWith('\n'))
+        value.prepend(QChar('\''));
+    return QChar('"') + value.replace(QStringLiteral("\""), QStringLiteral("\"\"")) + QChar('"');
+}
+}
+
+Report generate(const Inspect &inspect, const QStringList &selection, bool french) {
+    return Reader(inspect, french).run(selection);
+}
+
+QString dimension(qint64 value, bool french) {
+    return QStringLiteral("%1%2%3").arg(value / 100).arg(QChar(french ? ',' : '.')).arg(value % 100, 2, 10, QChar('0'));
+}
+
+QStringList headers(bool french) {
+    if (french)
+        return {"Désignation", "Quantité", "Longueur (mm)", "Largeur (mm)", "Épaisseur (mm)", "Matériau", "Chemins d’occurrence"};
+    return {"Designation", "Quantity", "Length (mm)", "Width (mm)", "Thickness (mm)", "Material", "Occurrence paths"};
+}
+
+QByteArray csv(const Report &report, bool french) {
+    const QChar separator = french ? ';' : ',';
+    auto headings = headers(french);
+    for (auto &heading : headings)
+        heading = cell(heading);
+    QByteArray bytes("\xef\xbb\xbf");
+    bytes += headings.join(separator).toUtf8() + "\r\n";
+    for (const auto &row : report.rows) {
+        const auto paths = QJsonDocument(QJsonArray::fromStringList(row.paths)).toJson(QJsonDocument::Compact);
+        const QStringList columns{cell(row.name), QString::number(row.paths.size()),
+            dimension(row.dimensions[0], french), dimension(row.dimensions[1], french),
+            dimension(row.dimensions[2], french), cell(row.material), cell(QString::fromUtf8(paths))};
+        bytes += columns.join(separator).toUtf8() + "\r\n";
+    }
+    return bytes;
+}
+}
