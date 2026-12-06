@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QFile>
 #include <QFileDialog>
+#include <QJsonDocument>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -23,10 +24,13 @@ static QByteArray readFile(const QString &path) {
     return file.readAll();
 }
 
-static QByteArray runExe(const QString &exe, const QStringList &arguments, int expectedExit) {
+static QByteArray runExe(const QString &exe, const QStringList &arguments, int expectedExit, const QByteArray &input = {}) {
     QProcess process;
     process.start(exe, arguments);
-    require(process.waitForStarted() && process.waitForFinished(8000), "Cutlists EXE did not finish");
+    require(process.waitForStarted(), "Cutlists EXE did not start");
+    if (!input.isEmpty()) require(process.write(input) == input.size(), "Could not send request to Cutlists");
+    process.closeWriteChannel();
+    require(process.waitForFinished(8000), "Cutlists EXE did not finish");
     const auto diagnostics = process.readAllStandardError();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != expectedExit)
         qFatal("Unexpected Cutlists EXE exit %d: %s", process.exitCode(), diagnostics.constData());
@@ -114,6 +118,35 @@ int main(int argc, char **argv) {
     const auto fromRaw = output.filePath("plain.csv");
     runExe(exe, {raw, "--lang", "en", "--csv", fromRaw}, 0);
     require(readFile(fromRaw) == readFile(output.filePath("cut-list.csv")), "Plain and packed models differ");
+
+    QJsonObject request{{"schemaVersion", 1}, {"language", "en"}, {"scope", "drawing"},
+                        {"occurrencePaths", QJsonArray{}}, {"document", QJsonDocument::fromJson(json).object()}};
+    const auto requestBytes = [&] { return QJsonDocument(request).toJson(QJsonDocument::Compact); };
+    const auto fromHost = output.filePath("drawing-from-host.csv");
+    runExe(exe, {"--arkita-request-v1", "--csv", fromHost}, 0, requestBytes());
+    require(readFile(fromHost) == readFile(fromRaw), "The host snapshot changed the result for the full drawing");
+
+    const auto fullReport = cutlists::generate(inspect, {}, false);
+    const auto side = fullReport.rows.front().paths.front();
+    const auto nestedPath = side.split(u'/');
+    require(nestedPath.size() > 1, "Expected a nested side occurrence");
+    request.insert("scope", "selection");
+    QJsonArray nestedSelection;
+    nestedSelection.append(QJsonArray::fromStringList(nestedPath));
+    request.insert("occurrencePaths", nestedSelection);
+    const auto selectedFromHost = output.filePath("selection-from-host.csv");
+    runExe(exe, {"--arkita-request-v1", "--csv", selectedFromHost}, 0, requestBytes());
+    const auto selection = readFile(selectedFromHost);
+    require(selection.count("\r\n") == 2 && selection.contains(side.toUtf8()) &&
+            selection.contains("\"Côté\",1,900.00,300.00,18.00"), "The host selection did not identify one nested side");
+    request.insert("occurrencePaths", QJsonArray{});
+    const auto badRequest = output.filePath("invalid-host-request.csv");
+    runExe(exe, {"--arkita-request-v1", "--csv", badRequest}, 1, requestBytes());
+    require(!QFile::exists(badRequest), "An invalid selection produced a report for the entire drawing");
+    request.insert("scope", "drawing");
+    request.insert("schemaVersion", 2);
+    runExe(exe, {"--arkita-request-v1", "--csv", badRequest}, 1, requestBytes());
+    require(!QFile::exists(badRequest), "An unknown request version produced a report");
 
     const auto broken = output.filePath("truncated.arkt");
     QFile truncated(broken);

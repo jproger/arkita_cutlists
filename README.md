@@ -12,7 +12,7 @@ Modélisez chaque panneau comme un groupe ou une occurrence de composant. Cette 
 
 Une géométrie mêlant plusieurs pièces, un panneau percé, une définition dynamique ou un matériau incohérent déclenche un signalement. Vérifiez aussi les lignes dont le matériau est vide. Les occurrences masquées ou associées à une étiquette masquée sont ignorées. La langue de Windows détermine les libellés et les conventions du CSV, avec `--lang fr` ou `--lang en` pour la choisir explicitement. Le français utilise le point-virgule et la virgule décimale. Le CSV est encodé en UTF-8 avec BOM pour Excel.
 
-Le lecteur prend en charge les documents `.arkt` au format `0.1.0`, schéma `1.0.0`, en JSON natif ou dans le conteneur compressé `ARKT` v1, jusqu’à 64 Mio après décompression. L’EXE autonome travaille sur le fichier enregistré. Son raccord à la version EXE d’Arkita attend le contrat de lancement et d’accès au modèle actif.
+Le lecteur prend en charge les documents `.arkt` au format `0.1.0`, schéma `1.0.0`, en JSON natif ou dans le conteneur compressé `ARKT` v1, jusqu’à 64 Mio après décompression. L’EXE travaille sur un fichier enregistré ou sur une demande envoyée par un hôte Arkita compatible.
 
 ## English
 
@@ -26,9 +26,9 @@ Model each panel as a group or a component occurrence. This version recognises c
 
 Multiple parts in one geometry collection, panels with holes, dynamic definitions and inconsistent materials are flagged. Review rows with a blank material as well. Hidden occurrences and those on hidden tags are skipped. The Windows language determines the labels and CSV conventions. Use `--lang fr` or `--lang en` to choose explicitly. English uses a comma delimiter and decimal point. The CSV uses UTF-8 with a BOM for Excel.
 
-The reader supports `.arkt` format `0.1.0`, schema `1.0.0`, as native JSON or an `ARKT` v1 compressed container, up to 64 MiB after decompression. The standalone EXE works from the saved file. Connecting it to Arkita's EXE extension system requires the launch and active-model access contract.
+The reader supports `.arkt` format `0.1.0`, schema `1.0.0`, as native JSON or an `ARKT` v1 compressed container, up to 64 MiB after decompression. The EXE reads a saved file or a request from a compatible Arkita host.
 
-## Interface provisoire / Temporary interface
+## Interface autonome / Standalone interface
 
 ```powershell
 .\ArkitaCutlists.exe "C:\path\cabinet.arkt" --lang fr
@@ -38,6 +38,24 @@ The reader supports `.arkt` format `0.1.0`, schema `1.0.0`, as native JSON or an
 Sans chemin, l’EXE ouvre un sélecteur. `--entity ID` limite le rapport à une occurrence racine et peut être répété. `--csv` exporte directement et écrit les avertissements sur la sortie d’erreur. Le code de sortie vaut `0` après un export réussi et `1` si l’export a échoué.
 
 Without a path the EXE opens a picker. `--entity ID` limits the report to a root occurrence and can be repeated. `--csv` exports directly and writes warnings to standard error. The exit code is `0` after a successful export and `1` if export failed.
+
+## Appel par Arkita / Invocation by Arkita
+
+Arkita lance `ArkitaCutlists.exe --arkita-request-v1`, écrit un seul objet JSON UTF-8 d’au plus 64 Mio sur l’entrée standard du processus (`stdin`), puis ferme ce flux. Le champ `document` contient le document Arkita complet en JSON, y compris les modifications non enregistrées. `occurrencePaths` est un tableau de chemins d’occurrences depuis la racine. Chaque chemin est un tableau d’identifiants. Le champ `scope` vaut `drawing` avec un tableau vide, ou `selection` avec une liste non vide. Le champ `language` vaut `fr` ou `en`.
+
+Arkita launches `ArkitaCutlists.exe --arkita-request-v1`, sends one UTF-8 JSON object of at most 64 MiB to stdin and then closes the stream. The `document` field contains the full Arkita JSON document, including unsaved edits. `occurrencePaths` is an array of root-relative occurrence paths. Each path is an array of IDs. `scope` is `drawing` with no paths, or `selection` with a non-empty list. `language` is `fr` or `en`.
+
+| Champ / Field | Exemple / Example |
+|---|---|
+| `schemaVersion` | `1` |
+| `language` | `"fr"` |
+| `scope` | `"selection"` |
+| `occurrencePaths` | `[["group_meuble", "instance_cote"]]` |
+| `document` | Document Arkita complet / Full Arkita document |
+
+Sur un hôte compatible, définissez `ARKITA_CUTLISTS_EXE` sur le chemin absolu de l’EXE et redémarrez Arkita. La commande « Fiche de débit Cutlists… » apparaît dans le menu Plan. La génération n’écrit pas dans le plan source. L’aperçu permet de choisir le CSV. Pour une recette scriptée, ajoutez `--csv` suivi du chemin de sortie. Fermer l’aperçu renvoie `0`, un échec renvoie `1`.
+
+On a compatible host, set `ARKITA_CUTLISTS_EXE` to the EXE’s absolute path and restart Arkita. The Drawing menu shows “Cutlists cutting list…”. Generating a cut list leaves the source drawing untouched. The preview lets the user choose the CSV destination. For a scripted test, pass `--csv` followed by the output path. Closing the preview returns `0`. An error returns `1`.
 
 ## Compilation / Build
 

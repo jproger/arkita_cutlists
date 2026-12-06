@@ -51,11 +51,11 @@ QString field(const QJsonObject &object, const char *key) {
 }
 }
 
-WorkModel::WorkModel(const QString &path) {
-    const auto document = QJsonDocument::fromJson(readDocument(path));
-    const auto model = document.object();
+WorkModel::WorkModel(const QString &path) : WorkModel(QJsonDocument::fromJson(readDocument(path)).object()) {}
+
+WorkModel::WorkModel(const QJsonObject &model) {
     const auto header = model.value("header").toObject();
-    if (!document.isObject() || model.value("kind") != "architaWorkDocument")
+    if (model.value("kind") != "architaWorkDocument")
         throw std::runtime_error("invalid_document");
     if (model.value("domain") != "model3D" || model.value("formatVersion") != "0.1.0" ||
         header.value("schemaVersion") != "1.0.0" || header.value("kind") != "archita_document" ||

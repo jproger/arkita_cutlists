@@ -166,11 +166,16 @@ class Reader {
 public:
     Reader(const Inspect &inspect, bool french) : inspect_(inspect), french_(french) {}
 
-    Report run(const QStringList &selection) {
+    Report run(const QList<QStringList> &selection, bool requireAllSelected) {
         const auto roots = page("entities");
         if (!context_.value("editPath").toArray().isEmpty())
             throw std::runtime_error("edit_context");
-        const auto selected = QSet<QString>(selection.begin(), selection.end());
+        for (const auto &path : selection) {
+            selectedPaths_.insert(pathText(path));
+            for (qsizetype depth = 1; depth < path.size(); ++depth)
+                selectedAncestors_.insert(pathText(path.first(depth)));
+        }
+        unseenPaths_ = selectedPaths_;
         for (const auto &item : page("definitions"))
             definitions_.insert(field(item, "id"), item);
         for (const auto &item : page("materials"))
@@ -178,7 +183,9 @@ public:
         for (const auto &item : page("tags"))
             if (!item.value("visible").toBool(true))
                 hiddenTags_.insert(field(item, "id"));
-        visit(roots, {}, identity, {}, {}, {}, selected);
+        visit(roots, {}, identity, {}, {}, {}, selection.isEmpty());
+        if (requireAllSelected && !unseenPaths_.isEmpty())
+            throw std::runtime_error("invalid_selection");
         for (auto &[key, row] : grouped_) {
             // Excel retains at most 32,767 characters per cell. IDs contain no JSON escapes.
             Row chunk{row.name, row.material, row.dimensions, {}};
@@ -233,7 +240,7 @@ private:
 
     void visit(const Records &records, const QStringList &path, const Basis &basis,
                const QString &name, const QString &paint, QStringList ancestors,
-               const QSet<QString> &selected = {}) {
+               bool included) {
         Box box;
         QSet<QString> punched;
         for (const auto &item : records)
@@ -243,21 +250,27 @@ private:
         bool unsupported = false;
         for (const auto &item : records) {
             const auto id = field(item, "id");
-            if (!selected.isEmpty() && !selected.contains(id))
+            const auto occurrence = isOccurrence(item);
+            if (!occurrence && !included)
                 continue;
+            auto childPath = path;
+            childPath.append(id);
+            const auto key = occurrence ? pathText(childPath) : QString{};
+            const auto selected = occurrence && selectedPaths_.contains(key);
+            if (!included && !selected && !selectedAncestors_.contains(key))
+                continue;
+            if (selected) unseenPaths_.remove(key);
             if (item.value("hidden").toBool() || item.value("dynamicHidden").toBool() ||
                 hiddenTags_.contains(field(item, "tagId"))) {
                 // Keep topological records intact. Visibility matters at occurrence level.
                 if (isOccurrence(item) || item.value("kind") == "imagePlacement")
                     continue;
             }
-            if (!isOccurrence(item)) {
+            if (!occurrence) {
                 if (!box.read(item) && item.value("kind") != "guidePoint" && item.value("kind") != "guideLine")
                     unsupported = true;
                 continue;
             }
-            auto childPath = path;
-            childPath.append(id);
             if (++occurrences_ > 50000)
                 throw std::runtime_error("model_too_large");
             const auto definition = field(item, "definitionId");
@@ -284,7 +297,7 @@ private:
             childAncestors.append(definition);
             const auto material = field(item, "materialId");
             visit(entities_.value(definition), childPath, appendTransform(basis, item.value("transform").toArray()),
-                  childName, material.isEmpty() ? paint : material, std::move(childAncestors));
+                  childName, material.isEmpty() ? paint : material, std::move(childAncestors), included || selected);
         }
 
         if (path.isEmpty()) {
@@ -334,6 +347,7 @@ private:
     QHash<QString, QString> materials_;
     QHash<QString, Records> entities_;
     QSet<QString> hiddenTags_;
+    QSet<QString> selectedPaths_, selectedAncestors_, unseenPaths_;
     qsizetype occurrences_ = 0;
     std::map<std::tuple<QString, QString, QString, std::array<qint64, 3>>, Row> grouped_;
     Report report_;
@@ -349,7 +363,14 @@ QString cell(QString value) {
 }
 
 Report generate(const Inspect &inspect, const QStringList &selection, bool french) {
-    return Reader(inspect, french).run(selection);
+    QList<QStringList> paths;
+    for (const auto &id : selection)
+        paths.append(QStringList{id});
+    return Reader(inspect, french).run(paths, false);
+}
+
+Report generateForPaths(const Inspect &inspect, const QList<QStringList> &selection, bool french) {
+    return Reader(inspect, french).run(selection, true);
 }
 
 QString dimension(qint64 value, bool french) {

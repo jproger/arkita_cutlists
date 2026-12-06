@@ -23,6 +23,7 @@ struct Report {
 
 using Inspect = std::function<QJsonObject(const QJsonObject &)>;
 Report generate(const Inspect &inspect, const QStringList &selection, bool french);
+Report generateForPaths(const Inspect &inspect, const QList<QStringList> &selection, bool french);
 QString dimension(qint64 value, bool french);
 QStringList headers(bool french);
 QByteArray csv(const Report &report, bool french);

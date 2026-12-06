@@ -4,9 +4,14 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QLocale>
 #include <cstdio>
 #include <stdexcept>
+#ifdef Q_OS_WIN
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 QString text(bool french, const char *fr, const char *en) {
@@ -19,6 +24,55 @@ int fail(const QString &message, bool french, bool batch) {
     else
         cutlists::showMessage(nullptr, message, french);
     return 1;
+}
+
+struct ArkitaRequest {
+    bool french;
+    QJsonObject document;
+    QList<QStringList> selection;
+};
+
+ArkitaRequest readArkitaRequest() {
+    constexpr qsizetype maxBytes = 64 * 1024 * 1024;
+#ifdef Q_OS_WIN
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1)
+        throw std::runtime_error("invalid_request");
+#endif
+    QByteArray bytes;
+    char buffer[64 * 1024];
+    while (const auto count = std::fread(buffer, 1, sizeof(buffer), stdin)) {
+        if (count > size_t(maxBytes - bytes.size()))
+            throw std::runtime_error("file_too_large");
+        bytes.append(buffer, qsizetype(count));
+    }
+    if (std::ferror(stdin)) throw std::runtime_error("invalid_request");
+    const auto request = QJsonDocument::fromJson(bytes).object();
+    const auto language = request.value("language").toString();
+    const auto scope = request.value("scope").toString();
+    const auto paths = request.value("occurrencePaths");
+    if (request.size() != 5 || request.value("schemaVersion") != QJsonValue(1) ||
+        (language != "fr" && language != "en") || (scope != "drawing" && scope != "selection") ||
+        !request.value("document").isObject() || !paths.isArray())
+        throw std::runtime_error("invalid_request");
+
+    const auto occurrences = paths.toArray();
+    if (occurrences.isEmpty() != (scope == "drawing") || occurrences.size() > 512)
+        throw std::runtime_error("invalid_selection");
+    ArkitaRequest result{language == "fr", request.value("document").toObject(), {}};
+    for (const auto &raw : occurrences) {
+        const auto parts = raw.toArray();
+        if (parts.isEmpty() || parts.size() > 64)
+            throw std::runtime_error("invalid_selection");
+        QStringList path;
+        for (const auto &part : parts) {
+            auto id = part.toString();
+            if (id.isEmpty() || id.size() > 160 || id.contains(u'/'))
+                throw std::runtime_error("invalid_selection");
+            path.append(std::move(id));
+        }
+        result.selection.append(std::move(path));
+    }
+    return result;
 }
 }
 
@@ -36,7 +90,9 @@ int main(int argc, char **argv) {
                                                       "Root occurrence ID (repeatable)."), "id");
     const QCommandLineOption output("csv", text(french, "Exporter directement vers un fichier CSV.",
                                                 "Export directly to a CSV file."), "path");
-    parser.addOptions({language, selection, output});
+    const QCommandLineOption request("arkita-request-v1", text(french, "Lire une demande Arkita sur stdin.",
+                                                             "Read an Arkita request from stdin."));
+    parser.addOptions({language, selection, output, request});
     if (!parser.parse(app.arguments()))
         return fail(parser.errorText(), french, app.arguments().contains("--csv"));
     const bool batch = parser.isSet(output);
@@ -48,17 +104,30 @@ int main(int argc, char **argv) {
     }
 
     const auto files = parser.positionalArguments();
-    if (files.size() > 1 || (batch && files.isEmpty()))
+    const bool fromArkita = parser.isSet(request);
+    if (fromArkita && (!files.isEmpty() || parser.isSet(language) || parser.isSet(selection)))
+        return fail(text(french, "La demande Arkita contient le plan, la langue et la sélection.",
+                         "The Arkita request supplies the drawing, language and selection."), french, batch);
+    if (files.size() > 1 || (batch && files.isEmpty() && !fromArkita))
         return fail(text(french, "Indiquez un seul fichier .arkt.", "Specify one .arkt file."), french, batch);
-    const auto path = files.isEmpty() ? cutlists::chooseModel(french) : files.first();
-    if (path.isEmpty())
-        return 0;
-    if (QFileInfo(path).suffix().compare("arkt", Qt::CaseInsensitive) != 0)
-        return fail(text(french, "Sélectionnez un fichier .arkt.", "Select an .arkt file."), french, batch);
     try {
-        const cutlists::WorkModel model(path);
-        const auto report = cutlists::generate([&](const QJsonObject &query) { return model.inspect(query); },
-                                               parser.values(selection), french);
+        QString path;
+        cutlists::Report report;
+        if (fromArkita) {
+            const auto payload = readArkitaRequest();
+            french = payload.french;
+            const cutlists::WorkModel model(payload.document);
+            report = cutlists::generateForPaths([&](const QJsonObject &query) { return model.inspect(query); },
+                                                payload.selection, french);
+        } else {
+            path = files.isEmpty() ? cutlists::chooseModel(french) : files.first();
+            if (path.isEmpty()) return 0;
+            if (QFileInfo(path).suffix().compare("arkt", Qt::CaseInsensitive) != 0)
+                return fail(text(french, "Sélectionnez un fichier .arkt.", "Select an .arkt file."), french, batch);
+            const cutlists::WorkModel model(path);
+            report = cutlists::generate([&](const QJsonObject &query) { return model.inspect(query); },
+                                       parser.values(selection), french);
+        }
         if (!batch) {
             cutlists::showReport(report, french);
             return 0;
@@ -68,13 +137,15 @@ int main(int argc, char **argv) {
         if (report.rows.empty())
             return fail(text(french, "Aucun panneau à exporter.", "No panels to export."), french, batch);
         const QFileInfo target(parser.value(output));
-        const auto source = QFileInfo(path).canonicalFilePath();
-        if (target.canonicalFilePath().compare(source, Qt::CaseInsensitive) == 0 ||
+        if ((!path.isEmpty() && target.canonicalFilePath().compare(QFileInfo(path).canonicalFilePath(), Qt::CaseInsensitive) == 0) ||
             !cutlists::saveCsv(target.absoluteFilePath(), report, french))
             return fail(text(french, "Impossible d’enregistrer le fichier CSV.", "Could not save the CSV file."), french, batch);
         return 0;
     } catch (const std::exception &error) {
         const QByteArrayView code(error.what());
+        if (code == "invalid_request" || code == "invalid_selection")
+            return fail(text(french, "La demande Cutlists ou la sélection est invalide.",
+                             "The Cutlists request or selection is invalid."), french, batch);
         if (code == "unsupported_document")
             return fail(text(french, "Cette version du fichier .arkt n’est pas prise en charge.",
                              "This .arkt file version is unsupported."), french, batch);

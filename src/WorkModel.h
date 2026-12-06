@@ -7,10 +7,10 @@
 
 namespace cutlists {
 
-// Adapter for the standalone preview. The future Arkita launcher can provide its own Inspect.
 class WorkModel {
 public:
     explicit WorkModel(const QString &path);
+    explicit WorkModel(const QJsonObject &model);
     QJsonObject inspect(const QJsonObject &query) const;
 
 private:
