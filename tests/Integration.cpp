@@ -2,6 +2,7 @@
 #include "SheetLayout.h"
 #include "WorkModel.h"
 #include "Export.h"
+#include "JsonInput.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -42,6 +43,82 @@ static QByteArray runExe(const QString &exe, const QStringList &arguments, int e
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != expectedExit)
         qFatal("Unexpected Cutlists EXE exit %d: %s", process.exitCode(), diagnostics.constData());
     return diagnostics;
+}
+
+static void checkInputRejection(const QString &exe, const QTemporaryDir &folder, const QString &test,
+                                const QByteArray &document, const QByteArray &english, const QByteArray &french) {
+    const auto exportPath = folder.filePath(test + ".csv");
+    const auto verify = [&](const QStringList &arguments, const QByteArray &request = {}) {
+        const auto stderrText = runExe(exe, arguments, 1, request);
+        if (!stderrText.contains(english) && !stderrText.contains(french))
+            qFatal("Expected %s for %s; got %s", english.constData(), qPrintable(test), stderrText.constData());
+        require(!QFile::exists(exportPath), "A rejected document left an export behind");
+    };
+    for (const bool packed : {false, true}) {
+        const auto saved = folder.filePath(test + (packed ? "-packed.arkt" : ".arkt"));
+        QFile file(saved);
+        const auto bytes = packed ? QByteArray("ARKT\x01", 5) + qCompress(document) : document;
+        require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "Could not write a bounded input fixture");
+        file.close();
+        verify({saved, "--lang", "en", "--csv", exportPath});
+    }
+    const auto request = QByteArray(R"({"version":1,"action":"cut-list","phase":"open","drawing":)"
+        R"({"schemaVersion":1,"language":"en","scope":"drawing","occurrencePaths":[],"document":)") + document + "}}";
+    verify({"--arkita-action", "cut-list", "--csv", exportPath}, request);
+}
+
+static void testInputLimits(const QString &exe, const QTemporaryDir &folder, const QByteArray &document) {
+    require(cutlists::parseBoundedJson(R"({"value":"[{,}]\"hello\\","items":[1,-2e4,true,null]})")
+            .value("items").toArray().size() == 4, "The preflight misread valid strings or primitives");
+
+    auto model = QJsonDocument::fromJson(document).object();
+    auto geometry = model.value("geometry").toArray();
+    const auto hierarchy = model.value("hierarchy").toArray();
+    QHash<QString, QString> definitions;
+    QHash<QString, int> occurrenceCounts;
+    for (const auto &raw : hierarchy) {
+        const auto record = raw.toObject();
+        if (record.value("kind") == "definition")
+            definitions.insert(record.value("ownedCollectionId").toString(), record.value("id").toString());
+        if (record.value("kind") == "group" || record.value("kind") == "componentInstance")
+            ++occurrenceCounts[record.value("definitionId").toString()];
+    }
+    auto loopIndex = qsizetype(0);
+    for (; loopIndex < geometry.size(); ++loopIndex) {
+        const auto record = geometry.at(loopIndex).toObject();
+        if (record.value("kind") == "loop" &&
+            occurrenceCounts.value(definitions.value(record.value("collectionId").toString())) > 1)
+            break;
+    }
+    require(loopIndex < geometry.size(), "Expected loop geometry in a reused definition");
+    const auto originalLoop = geometry.at(loopIndex).toObject();
+    auto loop = originalLoop;
+    auto edges = loop.value("edges").toArray();
+    auto use = edges.first().toObject();
+    use.insert("edgeId", QString(cutlists::referenceLengthLimit + 1, u'e'));
+    edges.replace(0, use);
+    loop.insert("edges", edges);
+    geometry.replace(loopIndex, loop);
+    model.insert("geometry", geometry);
+    checkInputRejection(exe, folder, "oversized-edge-id", QJsonDocument(model).toJson(QJsonDocument::Compact),
+                        "geometry reference limits", "références géométriques hors limites");
+    loop = originalLoop;
+    edges = loop.value("edges").toArray();
+    const auto validUse = edges.first();
+    while (edges.size() <= cutlists::geometryReferenceLimit) edges.append(validUse);
+    loop.insert("edges", edges);
+    geometry.replace(loopIndex, loop);
+    model.insert("geometry", geometry);
+    checkInputRejection(exe, folder, "too-many-loop-edges", QJsonDocument(model).toJson(QJsonDocument::Compact),
+                        "geometry reference limits", "références géométriques hors limites");
+
+    const auto dense = QByteArray(R"({"budgetProbe":[)") + QByteArray("0,").repeated(cutlists::jsonTokenLimit) +
+                       "0]," + document.sliced(1);
+    require(dense.size() < cutlists::inputByteLimit, "The dense fixture must fit the input byte cap");
+    checkInputRejection(exe, folder, "too-many-json-tokens", dense, "JSON structure limits", "limites de structure JSON");
+    const auto deep = QByteArray(R"({"budgetProbe":)") + QByteArray(cutlists::jsonDepthLimit, '[') +
+                      "0" + QByteArray(cutlists::jsonDepthLimit, ']') + "," + document.sliced(1);
+    checkInputRejection(exe, folder, "too-deep-json", deep, "JSON structure limits", "limites de structure JSON");
 }
 
 static void testRequestDeadline(const QString &exe) {
@@ -328,6 +405,7 @@ int main(int argc, char **argv) {
     require(!json.isEmpty() && plain.open(QIODevice::WriteOnly) && plain.write(json) == json.size(),
             "Could not create the uncompressed fixture");
     plain.close();
+    testInputLimits(exe, output, json);
     const auto fromRaw = output.filePath("plain.csv");
     runExe(exe, {raw, "--lang", "en", "--csv", fromRaw}, 0);
     require(readFile(fromRaw) == readFile(output.filePath("cut-list.csv")), "Plain and packed models differ");

@@ -1,4 +1,5 @@
 #include "CutList.h"
+#include "JsonInput.h"
 #include "ResourceLimits.h"
 
 #include <QHash>
@@ -263,12 +264,13 @@ private:
     static QJsonObject checkedRecord(QJsonObject item) {
         // These fields are read and compared again for every instance of a definition.
         // Bound their size before caching the definition's records.
-        for (const auto *key : {"kind", "id", "definitionId", "tagId", "punchHoleHostId", "materialId",
-                                "startVertexId", "endVertexId", "outerLoopId", "frontMaterialId", "backMaterialId"}) {
-            if (item.value(QLatin1StringView(key)).toString().size() > reportLabelLimit)
+        checkGeometryReferences(item);
+        for (const auto *key : {"kind", "definitionId", "punchHoleHostId"}) {
+            if (item.value(QLatin1StringView(key)).toStringView().size() > referenceLengthLimit)
                 throw std::runtime_error("invalid_document");
         }
-        if (item.value("name").toString().size() > reportLabelLimit)
+        const auto name = item.value("name");
+        if (name.toStringView().size() > reportLabelLimit * 3 || name.toString().size() > reportLabelLimit)
             throw std::runtime_error("report_too_large");
         return item;
     }

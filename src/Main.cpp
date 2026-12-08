@@ -1,12 +1,12 @@
 #include "Preview.h"
 #include "WorkModel.h"
+#include "JsonInput.h"
 #include "ResourceLimits.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDeadlineTimer>
 #include <QFileInfo>
-#include <QJsonDocument>
 #include <QLocale>
 #include <algorithm>
 #include <cstdio>
@@ -42,7 +42,6 @@ struct ArkitaRequest {
 };
 
 QJsonObject readJsonInput() {
-    constexpr qsizetype maxBytes = 64 * 1024 * 1024;
     const QDeadlineTimer deadline(cutlists::requestTimeoutMs, Qt::PreciseTimer);
 #ifdef Q_OS_WIN
     const auto input = GetStdHandle(STD_INPUT_HANDLE);
@@ -88,16 +87,16 @@ QJsonObject readJsonInput() {
 #endif
         if (deadline.hasExpired()) throw std::runtime_error("request_timeout");
         if (count == 0) break;
-        if (qsizetype(count) > maxBytes - bytes.size())
+        if (qsizetype(count) > cutlists::inputByteLimit - bytes.size())
             throw std::runtime_error("file_too_large");
         bytes.append(buffer, qsizetype(count));
     }
-    return QJsonDocument::fromJson(bytes).object();
+    return cutlists::parseBoundedJson(bytes);
 }
 
 ArkitaRequest parseDrawing(const QJsonObject &request) {
-    const auto language = request.value("language").toString();
-    const auto scope = request.value("scope").toString();
+    const auto language = request.value("language");
+    const auto scope = request.value("scope");
     const auto paths = request.value("occurrencePaths");
     if (request.size() != 5 || request.value("schemaVersion") != QJsonValue(1) ||
         (language != "fr" && language != "en") || (scope != "drawing" && scope != "selection") ||
@@ -114,6 +113,8 @@ ArkitaRequest parseDrawing(const QJsonObject &request) {
             throw std::runtime_error("invalid_selection");
         QStringList path;
         for (const auto &part : parts) {
+            if (part.toStringView().size() > cutlists::occurrenceIdLimit)
+                throw std::runtime_error("invalid_selection");
             auto id = part.toString();
             if (!cutlists::validOccurrenceId(id))
                 throw std::runtime_error("invalid_selection");
@@ -220,6 +221,12 @@ int main(int argc, char **argv) {
         if (code == "report_too_large")
             return fail(text(french, "La fiche de débit contient trop de texte.",
                              "The cut list contains too much text."), french, machine);
+        if (code == "json_structure_too_large")
+            return fail(text(french, "Le document dépasse les limites de structure JSON.",
+                             "The document exceeds the JSON structure limits."), french, machine);
+        if (code == "geometry_reference_limit")
+            return fail(text(french, "Le document contient des références géométriques hors limites.",
+                             "The document exceeds the geometry reference limits."), french, machine);
         if (code == "invalid_request" || code == "invalid_selection")
             return fail(text(french, "La demande Cutlists ou la sélection est invalide.",
                              "The Cutlists request or selection is invalid."), french, machine);

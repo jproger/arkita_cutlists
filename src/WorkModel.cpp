@@ -1,8 +1,8 @@
 #include "WorkModel.h"
+#include "JsonInput.h"
 #include "ResourceLimits.h"
 
 #include <QFile>
-#include <QJsonDocument>
 #include <QtEndian>
 #include <algorithm>
 #include <stdexcept>
@@ -10,7 +10,6 @@
 
 namespace cutlists {
 namespace {
-constexpr qsizetype fileLimit = 64 * 1024 * 1024;
 constexpr QByteArrayView magic = "ARKT";
 constexpr char containerVersion = 1;
 constexpr qsizetype sizeOffset = magic.size() + 1;
@@ -20,10 +19,10 @@ QByteArray readDocument(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         throw std::runtime_error("file_unreadable");
-    if (file.size() > fileLimit)
+    if (file.size() > inputByteLimit)
         throw std::runtime_error("file_too_large");
-    auto bytes = file.read(fileLimit + 1);
-    if (bytes.size() > fileLimit)
+    auto bytes = file.read(inputByteLimit + 1);
+    if (bytes.size() > inputByteLimit)
         throw std::runtime_error("file_too_large");
     if (file.error() != QFileDevice::NoError)
         throw std::runtime_error("file_unreadable");
@@ -32,7 +31,7 @@ QByteArray readDocument(const QString &path) {
     if (bytes.size() <= dataOffset || bytes.at(magic.size()) != containerVersion)
         throw std::runtime_error("unsupported_document");
     const auto decodedSize = qFromBigEndian<quint32>(bytes.constData() + sizeOffset);
-    if (decodedSize > fileLimit)
+    if (decodedSize > inputByteLimit)
         throw std::runtime_error("file_too_large");
     if (decodedSize == 0)
         throw std::runtime_error("invalid_document");
@@ -48,11 +47,14 @@ QByteArray readDocument(const QString &path) {
 }
 
 QString field(const QJsonObject &object, const char *key) {
-    return object.value(QLatin1StringView(key)).toString();
+    const auto value = object.value(QLatin1StringView(key));
+    if (value.toStringView().size() > referenceLengthLimit)
+        throw std::runtime_error("invalid_document");
+    return value.toString();
 }
 }
 
-WorkModel::WorkModel(const QString &path) : WorkModel(QJsonDocument::fromJson(readDocument(path)).object()) {}
+WorkModel::WorkModel(const QString &path) : WorkModel(parseBoundedJson(readDocument(path))) {}
 
 WorkModel::WorkModel(const QJsonObject &model) {
     const auto header = model.value("header").toObject();
@@ -74,7 +76,9 @@ WorkModel::WorkModel(const QJsonObject &model) {
     }
 
     for (const auto &item : model.value("geometry").toArray()) {
-        const auto collection = field(item.toObject(), "collectionId");
+        const auto record = item.toObject();
+        checkGeometryReferences(record);
+        const auto collection = field(record, "collectionId");
         if (collection.isEmpty())
             throw std::runtime_error("invalid_document");
         collections_[collection].append(item);

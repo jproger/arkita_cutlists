@@ -15,7 +15,7 @@ else()
     set(cutlists_zlib ZLIB::ZLIB)
 endif()
 
-add_library(CutlistsReport STATIC src/CutList.cpp src/WorkModel.cpp src/Preview.cpp src/Export.cpp
+add_library(CutlistsReport STATIC src/CutList.cpp src/WorkModel.cpp src/JsonInput.cpp src/Preview.cpp src/Export.cpp
     src/SheetLayout.cpp src/SheetPreview.cpp)
 target_include_directories(CutlistsReport PUBLIC src)
 target_link_libraries(CutlistsReport PUBLIC Qt6::Widgets PRIVATE ${cutlists_zlib})

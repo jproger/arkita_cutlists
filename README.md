@@ -67,6 +67,10 @@ L’hôte dispose de cinq secondes pour écrire la demande et fermer le flux. Un
 
 The host has five seconds to write the request and close the stream. A timeout returns exit code `1` with a diagnostic on stderr. Selection segments and model occurrence IDs must contain 1 to 160 ASCII letters, digits, hyphens or underscores.
 
+Avant que Qt construise l’arbre JSON, un parcours des octets limite l’entrée à 2 000 000 d’éléments (valeurs, conteneurs et clés) et à 128 niveaux d’imbrication. Ce contrôle s’applique aux fichiers JSON, au contenu décompressé d’un dessin ARKT et à la demande complète du catalogue. Les listes de références géométriques sont limitées à 8 192 entrées et les identifiants à 512 unités de stockage. Leur longueur est contrôlée sans conversion en chaîne avant l’indexation et la mise en cache des définitions.
+
+Before Qt builds the JSON tree, a byte scan caps input at 2,000,000 tokens (values, containers and keys) and 128 nesting levels. It checks JSON files, the decompressed contents of an ARKT drawing and the complete catalogue request. Geometry reference lists are capped at 8,192 entries and IDs at 512 storage code units. The extension measures their length without converting them to strings before indexing records and caching definitions.
+
 Le modèle est limité à 500 000 enregistrements à l’indexation. La génération dispose d’un budget distinct de 500 000 visites cumulées, y compris les pages et les parcours répétés de la même définition. La fiche est limitée à 1 048 576 unités UTF-16 avec des libellés de 512 unités au plus. Les avertissements sont limités à 200 lignes de 768 unités, résumé des omissions compris.
 
 The model is limited to 500,000 records at indexing. Report generation has a separate budget of 500,000 cumulative visits, including page reads and repeated scans of a shared definition. Report text is limited to 1,048,576 UTF-16 units with labels of up to 512 units. Warnings are limited to 200 lines of up to 768 units, including the omission summary.
