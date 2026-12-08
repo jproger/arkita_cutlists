@@ -1,0 +1,33 @@
+{
+  "kind": "arkita-extension",
+  "schemaVersion": 1,
+  "name": "Arkita Cut Lists",
+  "version": "0.1.0",
+  "description": "Create a parts list and cutting diagrams from the active Arkita drawing. Group parts by material and thickness and export CSV and PDF.",
+  "integration": {
+    "version": 1,
+    "actions": [
+      {
+        "id": "cut-list",
+        "label": "Arkita Cut Lists",
+        "presentation": "window",
+        "context": "drawing",
+        "menu": true
+      }
+    ],
+    "toolbars": [
+      {
+        "target": "drawing_toolbar",
+        "buttons": [
+          "cut-list"
+        ]
+      }
+    ]
+  },
+  "build": {
+    "profile": "cmake-qt",
+    "entry": "tools/build.ps1",
+    "test": "tools/test.ps1",
+    "artifact": "build/catalogue/ArkitaCutlists.exe"
+  }
+}

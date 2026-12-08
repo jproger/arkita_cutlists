@@ -188,12 +188,12 @@ public:
             throw std::runtime_error("invalid_selection");
         for (auto &[key, row] : grouped_) {
             // Excel retains at most 32,767 characters per cell. IDs contain no JSON escapes.
-            Row chunk{row.name, row.material, row.dimensions, {}};
+            Row chunk{row.name, row.material, row.dimensions, {}, row.materialId};
             qsizetype characters = 2;
             for (const auto &path : row.paths) {
                 if (characters + path.size() + 3 > 32767) {
                     report_.rows.push_back(std::move(chunk));
-                    chunk = Row{row.name, row.material, row.dimensions, {}};
+                    chunk = Row{row.name, row.material, row.dimensions, {}, row.materialId};
                     characters = 2;
                 }
                 chunk.paths.append(path);
@@ -336,7 +336,7 @@ private:
         if (materialIds.isEmpty())
             warn(name, path, "Aucun matériau assigné.", "No material assigned.");
         const auto key = std::tuple{name, ancestors.last(), materialId, *dimensions};
-        auto &row = grouped_.try_emplace(key, Row{name, material, *dimensions, {}}).first->second;
+        auto &row = grouped_.try_emplace(key, Row{name, material, *dimensions, {}, materialId}).first->second;
         row.paths.append(pathText(path));
     }
 

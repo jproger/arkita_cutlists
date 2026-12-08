@@ -1,4 +1,5 @@
 #include "Preview.h"
+#include "SheetLayout.h"
 #include "WorkModel.h"
 
 #include <QApplication>
@@ -11,6 +12,9 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QComboBox>
+#include <QLabel>
+#include <QTabWidget>
 #include <cstdio>
 
 static void require(bool ok, const char *description) {
@@ -37,7 +41,29 @@ static QByteArray runExe(const QString &exe, const QStringList &arguments, int e
     return diagnostics;
 }
 
-static void testPreview(const cutlists::Report &report, const QString &path, bool french) {
+static void testSheetLayout() {
+    const cutlists::Report report{{
+        {"Panels", "Oak", {58'000, 30'000, 1800}, {"a", "b"}, "oak"},
+        {"Other material", "Oak", {58'000, 30'000, 1800}, {"c"}, "other-oak"},
+        {"Other thickness", "Oak", {58'000, 30'000, 2200}, {"d"}, "oak"},
+        {"Too wide", "Oak", {80'000, 60'000, 1800}, {"e"}, "oak"},
+        {"Unspecified", {}, {10'000, 10'000, 1800}, {"f"}, {}},
+    }, {}};
+    const auto plan = cutlists::planSheets(report, {60'000, 63'000, 300, 1000, false});
+    require(plan.sheets.size() == 3 && plan.unplaced.size() == 2, "Stock mixed materials or thicknesses or accepted an invalid panel");
+    const auto &pieces = plan.sheets.front().pieces;
+    require(pieces.size() == 2 && pieces[0].x == 1000 && pieces[0].y == 1000 &&
+            pieces[1].y == pieces[0].y + pieces[0].width + 300 && pieces[1].occurrence == 1,
+            "The trim, part count or saw kerf was lost");
+    const cutlists::Report single{{report.rows.front()}, {}};
+    const auto locked = cutlists::planSheets(single, {32'000, 60'000, 300, 1000, false});
+    const auto rotated = cutlists::planSheets(single, {32'000, 60'000, 300, 1000, true});
+    require(locked.sheets.empty() && locked.unplaced.front().second == 2 &&
+            rotated.sheets.size() == 2 && rotated.unplaced.empty() &&
+            rotated.sheets.front().pieces.front().rotated, "Grain rotation must require opt-in");
+}
+
+static void testPreview(const cutlists::Report &report, const QString &path, const QString &pdf, bool french) {
     QTimer::singleShot(0, [&] {
         auto *preview = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         require(preview && preview->objectName() == "arkita_cutlists_preview", "Missing cut list preview");
@@ -60,6 +86,25 @@ static void testPreview(const cutlists::Report &report, const QString &path, boo
             QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
         });
         preview->findChild<QPushButton *>("arkita_cutlists_export")->click();
+        auto *tabs = preview->findChild<QTabWidget *>("cutlists_tabs");
+        require(tabs && tabs->count() == 2, "Cutting plan tab missing");
+        tabs->setCurrentIndex(1);
+        auto *exportPdf = preview->findChild<QPushButton *>("export_cutting_plan");
+        require(exportPdf && !exportPdf->isEnabled(), "The export was enabled before calculating");
+        preview->findChild<QPushButton *>("calculate_cutting_plan")->click();
+        auto *sheets = preview->findChild<QComboBox *>("sheet_selector");
+        const auto parts = preview->findChild<QTableWidget *>("sheet_parts")->rowCount();
+        if (!exportPdf->isEnabled() || sheets->count() < 1 || parts < 1)
+            qFatal("Preview PDF=%d sheets=%d index=%d details=%d (%s)", exportPdf->isEnabled(), sheets->count(),
+                sheets->currentIndex(), parts, qPrintable(preview->findChild<QLabel *>("cutting_plan_status")->text()));
+        QTimer::singleShot(0, [&] {
+            auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            require(picker && picker->acceptMode() == QFileDialog::AcceptSave, "PDF picker missing");
+            picker->selectFile(pdf);
+            QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+        });
+        exportPdf->click();
+        require(readFile(pdf).startsWith("%PDF-"), "Cutting diagram was not exported as PDF");
         preview->accept();
     });
     cutlists::showReport(report, french);
@@ -74,6 +119,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     require(app.arguments().size() == 3, "Expected the EXE and reference .arkt");
+    testSheetLayout();
     QTemporaryDir output;
     require(output.isValid(), "Could not isolate export files");
     const auto exe = app.arguments().at(1);
@@ -94,7 +140,7 @@ int main(int argc, char **argv) {
         const auto uiPath = output.filePath(french ? "apercu.csv" : "preview.csv");
         const auto cliPath = output.filePath(french ? "debit.csv" : "cut-list.csv");
         const auto report = cutlists::generate(inspect, french ? QStringList{first} : QStringList{}, french);
-        testPreview(report, uiPath, french);
+        testPreview(report, uiPath, output.filePath(french ? "debit.pdf" : "cutting-plan.pdf"), french);
         QStringList args{input, "--lang", french ? "fr" : "en", "--csv", cliPath};
         if (french)
             args.append({"--entity", first});
@@ -125,6 +171,22 @@ int main(int argc, char **argv) {
     const auto fromHost = output.filePath("drawing-from-host.csv");
     runExe(exe, {"--arkita-request-v1", "--csv", fromHost}, 0, requestBytes());
     require(readFile(fromHost) == readFile(fromRaw), "The host snapshot changed the result for the full drawing");
+
+    const QJsonObject catalogueRequest{{"version", 1}, {"action", "cut-list"}, {"phase", "open"},
+        {"locale", "en"}, {"drawing", request}};
+    const auto catalogueBytes = QJsonDocument(catalogueRequest).toJson(QJsonDocument::Compact);
+    const auto catalogueCsv = output.filePath("catalogue.csv");
+    runExe(exe, {"--arkita-action", "cut-list", "--csv", catalogueCsv}, 0, catalogueBytes);
+    require(readFile(catalogueCsv) == readFile(fromHost), "The catalogue changed the active drawing result");
+    QProcess window;
+    window.start(exe, {"--arkita-action", "cut-list"});
+    require(window.waitForStarted() && window.write(catalogueBytes) == catalogueBytes.size(),
+            "Could not launch the catalogue interface");
+    window.closeWriteChannel();
+    require(window.waitForReadyRead(5000) && window.readAllStandardOutput().trimmed() == R"({"ready":true})" &&
+            window.state() != QProcess::NotRunning, "The catalogue window did not acknowledge the request");
+    window.kill();
+    require(window.waitForFinished(5000), "Catalogue test window did not stop");
 
     const auto fullReport = cutlists::generate(inspect, {}, false);
     const auto side = fullReport.rows.front().paths.front();

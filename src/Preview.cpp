@@ -1,4 +1,5 @@
 #include "Preview.h"
+#include "SheetPreview.h"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -12,6 +13,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTableWidget>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 namespace cutlists {
@@ -72,8 +74,15 @@ void showReport(const Report &report, bool french) {
     QDialog preview;
     preview.setObjectName("arkita_cutlists_preview");
     preview.setWindowTitle(title(french));
-    preview.resize(850, 490);
-    auto *layout = new QVBoxLayout(&preview);
+    preview.resize(1100, 670);
+    auto *frame = new QVBoxLayout(&preview);
+    auto *tabs = new QTabWidget(&preview);
+    tabs->setObjectName("cutlists_tabs");
+    frame->addWidget(tabs);
+    auto *parts = new QWidget(tabs);
+    tabs->addTab(parts, tr(french, "Pièces", "Parts"));
+    tabs->addTab(sheetPreview(report, french), tr(french, "Plan de coupe", "Cutting plan"));
+    auto *layout = new QVBoxLayout(parts);
     if (report.rows.empty())
         layout->addWidget(new QLabel(tr(french, "Aucun panneau à exporter.", "No panels to export.")));
     else {

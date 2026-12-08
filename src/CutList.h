@@ -14,6 +14,7 @@ struct Row {
     QString material;
     std::array<qint64, 3> dimensions; // Hundredths of a millimetre.
     QStringList paths;
+    QString materialId;
 };
 
 struct Report {
