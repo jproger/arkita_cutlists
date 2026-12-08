@@ -1,8 +1,10 @@
 #include "Preview.h"
 #include "SheetLayout.h"
 #include "WorkModel.h"
+#include "Export.h"
 
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QJsonDocument>
@@ -16,6 +18,7 @@
 #include <QLabel>
 #include <QTabWidget>
 #include <cstdio>
+#include <filesystem>
 
 static void require(bool ok, const char *description) {
     if (!ok)
@@ -39,6 +42,135 @@ static QByteArray runExe(const QString &exe, const QStringList &arguments, int e
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != expectedExit)
         qFatal("Unexpected Cutlists EXE exit %d: %s", process.exitCode(), diagnostics.constData());
     return diagnostics;
+}
+
+static void testRequestDeadline(const QString &exe) {
+    QProcess process;
+    process.start(exe, {"--arkita-request-v1"});
+    require(process.waitForStarted(), "Could not start the request deadline test");
+    QElapsedTimer timer;
+    timer.start();
+    const QByteArray incomplete = R"({"schemaVersion":)";
+    require(process.write(incomplete) == incomplete.size(), "Could not write an incomplete test request");
+    // Keep the write channel open, as when a host stops sending a request.
+    require(process.waitForFinished(cutlists::requestTimeoutMs + 3000), "The incomplete request left the extension blocked");
+    const auto diagnostics = QString::fromUtf8(process.readAllStandardError());
+    require(timer.elapsed() >= cutlists::requestTimeoutMs - 250 &&
+            process.exitStatus() == QProcess::NormalExit && process.exitCode() == 1 &&
+            (diagnostics.contains("timed out") || diagnostics.contains("délai")) &&
+            process.readAllStandardOutput().isEmpty(), "Request timeout was not reported on stderr");
+}
+
+static void testExportLimits(const QTemporaryDir &folder, const QByteArray &drawing) {
+    const auto source = folder.filePath("opened.arkt");
+    QFile file(source);
+    require(file.open(QIODevice::WriteOnly) && file.write(drawing) == drawing.size(), "Could not stage export source");
+    file.close();
+    const auto simple = [](cutlists::BoundedOutput &out) { return out.write("test") == 4; };
+    require(!cutlists::saveExport(source, source, u"pdf", simple), "PDF accepted the source path");
+    require(!cutlists::saveExport(folder.filePath("export.txt"), source, u"pdf", simple), "PDF accepted the wrong suffix");
+    const auto alias = folder.filePath("drawing-alias.pdf");
+    std::error_code error;
+    std::filesystem::create_hard_link(source.toStdU16String(), alias.toStdU16String(), error);
+    require(!error, "Could not create a hard link for the alias test");
+    require(!cutlists::saveExport(alias, source, u"pdf", simple) &&
+            !cutlists::saveExport(alias, {}, u"pdf", simple) &&
+            readFile(alias) == drawing && readFile(source) == drawing, "PDF export accepted an alias of the source");
+
+    const auto target = folder.filePath("bounded.PDF");
+    const QByteArray chunk(64 * 1024, 'x');
+    const auto fill = [&](cutlists::BoundedOutput &output) {
+        for (auto remaining = cutlists::exportByteLimit; remaining > 0; remaining -= chunk.size())
+            if (output.write(chunk) != chunk.size()) return false;
+        return true;
+    };
+    require(cutlists::saveExport(target, {}, u"pdf", fill) && QFile(target).size() == cutlists::exportByteLimit,
+            "An export exactly at the byte ceiling failed");
+    require(!cutlists::saveExport(target, source, u"pdf", [&](cutlists::BoundedOutput &output) {
+        return fill(output) && output.write("!") == 1;
+    }) && QFile(target).size() == cutlists::exportByteLimit, "Oversized export replaced an existing file");
+    const auto partial = folder.filePath("oversized.csv");
+    require(!cutlists::saveExport(partial, {}, u"csv", [&](cutlists::BoundedOutput &output) {
+        return fill(output) && output.write("!") == 1;
+    }) && !QFile::exists(partial), "An oversized CSV left a partial destination");
+}
+
+static void testReportLimits(const cutlists::Inspect &fixture, const QStringList &sidePath) {
+    const QJsonObject context{{"documentId", "resource-test"}, {"editPath", QJsonArray{}}};
+    QJsonArray roots, geometry;
+    QJsonObject definition{{"id", "def_shared"}};
+    const QJsonArray transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto group = [&](QString id, QString name, QString definitionId) {
+        return QJsonObject{{"kind", "group"}, {"id", id}, {"name", name}, {"definitionId", definitionId},
+                           {"transform", transform}, {"materialId", "test_material"}};
+    };
+    const cutlists::Inspect inspect = [&](const QJsonObject &query) -> QJsonObject {
+        QJsonArray records, items;
+        const auto section = query.value("section").toString();
+        if (section == "entities") records = query.contains("definitionId") ? geometry : roots;
+        if (section == "definitions") records = QJsonArray{definition};
+        if (section == "materials") records = QJsonArray{QJsonObject{{"id", "test_material"}, {"name", "Oak"}}};
+        auto i = qsizetype(query.value("offset").toInt());
+        const auto end = std::min(i + query.value("limit").toInt(), records.size());
+        for (; i < end; ++i) items.append(records.at(i));
+        QJsonObject result{{"context", context}, {"items", items}};
+        if (end < records.size()) result.insert("nextOffset", end);
+        return result;
+    };
+    const auto expectError = [&](const QByteArray &code, const QList<QStringList> &selection = {}) {
+        try {
+            cutlists::generateForPaths(inspect, selection, false);
+        } catch (const std::runtime_error &error) {
+            require(QByteArray(error.what()) == code, error.what());
+            return;
+        }
+        qFatal("Expected rejection: %s", code.constData());
+    };
+
+    for (int i = 0; i < 2048; ++i) geometry.append(QJsonObject{{"kind", "guidePoint"}});
+    for (int i = 0; i < 130; ++i) roots.append(group("part_" + QString::number(i), "Part", "def_shared"));
+    expectError("model_too_large");
+    roots = QJsonArray{group("segment/child", "Part", "def_shared")};
+    expectError("invalid_document", {QStringList{"segment", "child"}});
+
+    roots = {};
+    for (int i = 0; i < cutlists::warningLimit + 10; ++i)
+        roots.append(group("part_" + QString::number(i), QString(cutlists::reportLabelLimit, u'A'), "missing"));
+    const auto warningReport = cutlists::generateForPaths(inspect, {}, false);
+    require(warningReport.warnings.size() == cutlists::warningLimit &&
+            warningReport.warnings.last() == "11 additional warnings omitted.", "Warning count or summary is incorrect");
+    for (const auto &warning : warningReport.warnings)
+        require(warning.size() <= cutlists::warningTextLimit, "Warning text exceeded its ceiling");
+
+    // Reuse the cabinet's real panel geometry; give its occurrences distinct report labels.
+    QString definitionId;
+    for (const auto &segment : sidePath) {
+        QJsonObject query{{"section", "entities"}, {"limit", 64}};
+        if (!definitionId.isEmpty()) query.insert("definitionId", definitionId);
+        QString next;
+        for (;;) {
+            const auto response = fixture(query);
+            for (const auto &record : response.value("items").toArray())
+                if (record.toObject().value("id").toString() == segment)
+                    next = record.toObject().value("definitionId").toString();
+            if (!next.isEmpty() || !response.contains("nextOffset")) break;
+            query.insert("offset", response.value("nextOffset"));
+        }
+        require(!next.isEmpty(), "Could not find the reference panel");
+        definitionId = next;
+    }
+    geometry = fixture({{"section", "entities"}, {"definitionId", definitionId}, {"limit", 128}}).value("items").toArray();
+    for (qsizetype i = 0; i < geometry.size(); ++i) {
+        auto record = geometry.at(i).toObject();
+        record.remove("frontMaterialId");
+        record.remove("backMaterialId");
+        geometry.replace(i, record);
+    }
+    roots = QJsonArray{group("part_0", "Part", "def_shared")};
+    require(cutlists::generateForPaths(inspect, {}, false).rows.size() == 1, "Resource fixture must produce a valid panel");
+    for (int i = 1; i < 2000; ++i)
+        roots.append(group("part_" + QString::number(i), QString(500, u'A') + QString::number(i), "def_shared"));
+    expectError("report_too_large");
 }
 
 static void testSheetLayout() {
@@ -104,10 +236,42 @@ static void testPreview(const cutlists::Report &report, const QString &path, con
             QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
         });
         exportPdf->click();
-        require(readFile(pdf).startsWith("%PDF-"), "Cutting diagram was not exported as PDF");
+        const auto bytes = readFile(pdf);
+        const auto trailer = bytes.lastIndexOf("startxref");
+        bool numberOk = false;
+        const auto offset = trailer < 0 ? -1 : bytes.sliced(trailer + 9).simplified().split(' ').front().toLongLong(&numberOk);
+        require(bytes.startsWith("%PDF-") && numberOk && offset > 0 && offset < trailer &&
+                bytes.sliced(offset).startsWith("xref") && bytes.trimmed().endsWith("%%EOF"), "Exported PDF has an invalid cross-reference table");
         preview->accept();
     });
     cutlists::showReport(report, french);
+}
+
+static void testPdfPageLimit(const QString &pdf) {
+    cutlists::Row panel{"Panel", "Oak", {200'000, 100'000, 1800}, {}, "oak"};
+    for (int i = 0; i <= cutlists::pdfPageLimit; ++i)
+        panel.paths.append("part_" + QString::number(i));
+    const cutlists::Report report{{std::move(panel)}, {}};
+    QTimer::singleShot(0, [&] {
+        auto *preview = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        require(preview != nullptr, "Missing preview for PDF page limit");
+        preview->findChild<QTabWidget *>("cutlists_tabs")->setCurrentIndex(1);
+        preview->findChild<QPushButton *>("calculate_cutting_plan")->click();
+        require(preview->findChild<QComboBox *>("sheet_selector")->count() == cutlists::pdfPageLimit + 1,
+                "The PDF page limit fixture did not generate enough sheets");
+        QTimer::singleShot(0, [&] {
+            auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            require(picker != nullptr, "Missing PDF picker for the page limit");
+            picker->selectFile(pdf);
+            QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+        });
+        preview->findChild<QPushButton *>("export_cutting_plan")->click();
+        require(!QFile::exists(pdf) &&
+                preview->findChild<QLabel *>("cutting_plan_status")->text().contains("export limits"),
+                "An export beyond the PDF page limit did not fail cleanly");
+        preview->accept();
+    });
+    cutlists::showReport(report, false);
 }
 
 int main(int argc, char **argv) {
@@ -126,6 +290,9 @@ int main(int argc, char **argv) {
     const auto input = app.arguments().at(2);
     const auto sourceBytes = readFile(input);
     require(sourceBytes.startsWith("ARKT"), "Expected the packed Arkita reference fixture");
+    testExportLimits(output, sourceBytes);
+    testRequestDeadline(exe);
+    testPdfPageLimit(output.filePath("too-many-sheets.pdf"));
 
     const cutlists::WorkModel model(input);
     const auto inspect = [&](const QJsonObject &query) { return model.inspect(query); };
@@ -192,6 +359,7 @@ int main(int argc, char **argv) {
     const auto side = fullReport.rows.front().paths.front();
     const auto nestedPath = side.split(u'/');
     require(nestedPath.size() > 1, "Expected a nested side occurrence");
+    testReportLimits(inspect, nestedPath);
     request.insert("scope", "selection");
     QJsonArray nestedSelection;
     nestedSelection.append(QJsonArray::fromStringList(nestedPath));

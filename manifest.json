@@ -2,7 +2,7 @@
   "kind": "arkita-extension",
   "schemaVersion": 1,
   "name": "Arkita Cut Lists",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Create a parts list and cutting diagrams from the active Arkita drawing. Group parts by material and thickness and export CSV and PDF.",
   "icon": "artwork/cut-lists-icon.webp",
   "preview": "artwork/cut-lists-preview.webp",

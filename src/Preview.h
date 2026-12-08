@@ -8,7 +8,7 @@ namespace cutlists {
 
 QString chooseModel(bool french);
 void showMessage(QWidget *parent, const QString &text, bool french);
-void showReport(const Report &report, bool french);
-bool saveCsv(const QString &path, const Report &report, bool french);
+void showReport(const Report &report, bool french, const QString &source = {});
+bool saveCsv(const QString &path, const Report &report, bool french, const QString &source = {});
 
 }

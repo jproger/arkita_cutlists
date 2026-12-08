@@ -1,4 +1,5 @@
 #include "WorkModel.h"
+#include "ResourceLimits.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -62,9 +63,15 @@ WorkModel::WorkModel(const QJsonObject &model) {
         header.value("world").toObject().value("lengthUnit") != "metre")
         throw std::runtime_error("unsupported_document");
 
-    for (const auto *family : {"geometry", "hierarchy", "appearance", "visibility"})
+    qsizetype remaining = recordLimit;
+    for (const auto *family : {"geometry", "hierarchy", "appearance", "visibility"}) {
         if (!model.value(QLatin1StringView(family)).isArray())
             throw std::runtime_error("invalid_document");
+        const auto count = model.value(QLatin1StringView(family)).toArray().size();
+        if (count > remaining)
+            throw std::runtime_error("model_too_large");
+        remaining -= count;
+    }
 
     for (const auto &item : model.value("geometry").toArray()) {
         const auto collection = field(item.toObject(), "collectionId");

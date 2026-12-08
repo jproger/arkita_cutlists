@@ -1,6 +1,8 @@
 #include "CutList.h"
+#include "ResourceLimits.h"
 
 #include <QHash>
+#include <QIODevice>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
@@ -167,14 +169,19 @@ public:
     Reader(const Inspect &inspect, bool french) : inspect_(inspect), french_(french) {}
 
     Report run(const QList<QStringList> &selection, bool requireAllSelected) {
+        if (selection.size() > 512)
+            throw std::runtime_error("invalid_selection");
         const auto roots = page("entities");
         if (!context_.value("editPath").toArray().isEmpty())
             throw std::runtime_error("edit_context");
         for (const auto &path : selection) {
+            if (path.isEmpty() || path.size() > 64 ||
+                !std::ranges::all_of(path, [](const auto &id) { return validOccurrenceId(id); }))
+                throw std::runtime_error("invalid_selection");
             selectedPaths_.insert(pathText(path));
-            for (qsizetype depth = 1; depth < path.size(); ++depth)
-                selectedAncestors_.insert(pathText(path.first(depth)));
         }
+        sortedPaths_ = selectedPaths_.values();
+        std::ranges::sort(sortedPaths_);
         unseenPaths_ = selectedPaths_;
         for (const auto &item : page("definitions"))
             definitions_.insert(field(item, "id"), item);
@@ -193,6 +200,7 @@ public:
             for (const auto &path : row.paths) {
                 if (characters + path.size() + 3 > 32767) {
                     report_.rows.push_back(std::move(chunk));
+                    chargeReportText(row.name.size() + row.material.size() + row.materialId.size());
                     chunk = Row{row.name, row.material, row.dimensions, {}, row.materialId};
                     characters = 2;
                 }
@@ -201,16 +209,32 @@ public:
             }
             report_.rows.push_back(std::move(chunk));
         }
+        if (omittedWarnings_)
+            report_.warnings.append(QString::fromUtf8(french_ ? "%1 avertissements supplémentaires omis."
+                                                              : "%1 additional warnings omitted.").arg(omittedWarnings_));
         return std::move(report_);
     }
 
 private:
+    void chargeVisits(qsizetype count) {
+        if (count > remainingVisits_)
+            throw std::runtime_error("model_too_large");
+        remainingVisits_ -= count;
+    }
+
+    void chargeReportText(qsizetype count) {
+        if (count > remainingReportText_)
+            throw std::runtime_error("report_too_large");
+        remainingReportText_ -= count;
+    }
+
     Records page(const char *section, const QString &definition = {}) {
         QJsonObject query{{"section", section}, {"limit", 64}};
         if (!definition.isEmpty())
             query.insert("definitionId", definition);
         Records records;
         while (true) {
+            chargeVisits(1);
             if (!context_.isEmpty())
                 query.insert("context", context_);
             const auto result = inspect_(query);
@@ -221,8 +245,12 @@ private:
                 (!context_.isEmpty() && context_ != result.value("context").toObject()))
                 throw std::runtime_error("invalid_model_reply");
             context_ = result.value("context").toObject();
-            for (const auto &item : result.value("items").toArray())
-                records.append(item.toObject());
+            const auto items = result.value("items").toArray();
+            if (items.size() > 64)
+                throw std::runtime_error("invalid_model_page");
+            chargeVisits(items.size());
+            for (const auto &item : items)
+                records.append(checkedRecord(item.toObject()));
             if (!result.contains("nextOffset"))
                 return records;
             const auto offset = result.value("nextOffset").toInt(-1);
@@ -232,10 +260,39 @@ private:
         }
     }
 
+    static QJsonObject checkedRecord(QJsonObject item) {
+        // These fields are read and compared again for every instance of a definition.
+        // Bound their size before caching the definition's records.
+        for (const auto *key : {"kind", "id", "definitionId", "tagId", "punchHoleHostId", "materialId",
+                                "startVertexId", "endVertexId", "outerLoopId", "frontMaterialId", "backMaterialId"}) {
+            if (item.value(QLatin1StringView(key)).toString().size() > reportLabelLimit)
+                throw std::runtime_error("invalid_document");
+        }
+        if (item.value("name").toString().size() > reportLabelLimit)
+            throw std::runtime_error("report_too_large");
+        return item;
+    }
+
+    bool hasSelectedDescendant(QString prefix) const {
+        prefix.append(u'/');
+        const auto candidate = std::ranges::lower_bound(sortedPaths_, prefix);
+        return candidate != sortedPaths_.end() && candidate->startsWith(prefix);
+    }
+
     void warn(const QString &name, const QStringList &path, const char *fr, const char *en) {
+        if (report_.warnings.size() >= warningLimit - 1) {
+            ++omittedWarnings_;
+            return;
+        }
         const auto message = QString::fromUtf8(french_ ? fr : en);
-        report_.warnings.append(path.isEmpty() ? message
-            : QStringLiteral("%1 [%2] — %3").arg(name, pathText(path), message));
+        if (path.isEmpty()) {
+            report_.warnings.append(message);
+            return;
+        }
+        const auto pathLimit = std::max<qsizetype>(0, warningTextLimit - reportLabelLimit - message.size() - 9);
+        const auto cue = pathText(path);
+        report_.warnings.append(QStringLiteral("%1 [%2] — %3").arg(
+            name.left(reportLabelLimit).simplified(), cue.size() > pathLimit ? cue.left(pathLimit) + u'…' : cue, message));
     }
 
     void visit(const Records &records, const QStringList &path, const Basis &basis,
@@ -243,6 +300,8 @@ private:
                bool included) {
         Box box;
         QSet<QString> punched;
+        chargeVisits(records.size());
+        chargeVisits(records.size());
         for (const auto &item : records)
             if (const auto host = field(item, "punchHoleHostId"); !host.isEmpty())
                 punched.insert(host);
@@ -254,10 +313,14 @@ private:
             if (!occurrence && !included)
                 continue;
             auto childPath = path;
-            childPath.append(id);
-            const auto key = occurrence ? pathText(childPath) : QString{};
+            if (occurrence) {
+                if (!validOccurrenceId(id))
+                    throw std::runtime_error("invalid_document");
+                childPath.append(id);
+            }
+            const auto key = occurrence && !selectedPaths_.isEmpty() ? pathText(childPath) : QString{};
             const auto selected = occurrence && selectedPaths_.contains(key);
-            if (!included && !selected && !selectedAncestors_.contains(key))
+            if (!included && !selected && !hasSelectedDescendant(key))
                 continue;
             if (selected) unseenPaths_.remove(key);
             if (item.value("hidden").toBool() || item.value("dynamicHidden").toBool() ||
@@ -317,6 +380,7 @@ private:
         if (!paint.isEmpty())
             materialIds.insert(paint);
         bool hasUnassignedFace = false;
+        chargeVisits(box.faces.size());
         for (const auto &face : box.faces) {
             const auto front = field(face, "frontMaterialId");
             const auto back = field(face, "backMaterialId");
@@ -336,8 +400,15 @@ private:
         if (materialIds.isEmpty())
             warn(name, path, "Aucun matériau assigné.", "No material assigned.");
         const auto key = std::tuple{name, ancestors.last(), materialId, *dimensions};
-        auto &row = grouped_.try_emplace(key, Row{name, material, *dimensions, {}, materialId}).first->second;
-        row.paths.append(pathText(path));
+        if (name.size() > reportLabelLimit || material.size() > reportLabelLimit ||
+            materialId.size() > reportLabelLimit)
+            throw std::runtime_error("report_too_large");
+        auto [row, inserted] = grouped_.try_emplace(key, Row{name, material, *dimensions, {}, materialId});
+        if (inserted)
+            chargeReportText(name.size() + material.size() + materialId.size() + 64);
+        const auto occurrencePath = pathText(path);
+        chargeReportText(occurrencePath.size() + 4);
+        row->second.paths.append(occurrencePath);
     }
 
     const Inspect &inspect_;
@@ -347,8 +418,12 @@ private:
     QHash<QString, QString> materials_;
     QHash<QString, Records> entities_;
     QSet<QString> hiddenTags_;
-    QSet<QString> selectedPaths_, selectedAncestors_, unseenPaths_;
+    QSet<QString> selectedPaths_, unseenPaths_;
+    QStringList sortedPaths_;
     qsizetype occurrences_ = 0;
+    qsizetype remainingVisits_ = recordLimit;
+    qsizetype remainingReportText_ = reportTextLimit;
+    qsizetype omittedWarnings_ = 0;
     std::map<std::tuple<QString, QString, QString, std::array<qint64, 3>>, Row> grouped_;
     Report report_;
 };
@@ -383,20 +458,22 @@ QStringList headers(bool french) {
     return {"Designation", "Quantity", "Length (mm)", "Width (mm)", "Thickness (mm)", "Material", "Occurrence paths"};
 }
 
-QByteArray csv(const Report &report, bool french) {
+bool writeCsv(QIODevice &output, const Report &report, bool french) {
+    const auto write = [&](const QByteArray &line) { return output.write(line) == line.size(); };
     const QChar separator = french ? ';' : ',';
     auto headings = headers(french);
     for (auto &heading : headings)
         heading = cell(heading);
-    QByteArray bytes("\xef\xbb\xbf");
-    bytes += headings.join(separator).toUtf8() + "\r\n";
+    if (!write(QByteArray("\xef\xbb\xbf") + headings.join(separator).toUtf8() + "\r\n"))
+        return false;
     for (const auto &row : report.rows) {
         const auto paths = QJsonDocument(QJsonArray::fromStringList(row.paths)).toJson(QJsonDocument::Compact);
         const QStringList columns{cell(row.name), QString::number(row.paths.size()),
             dimension(row.dimensions[0], french), dimension(row.dimensions[1], french),
             dimension(row.dimensions[2], french), cell(row.material), cell(QString::fromUtf8(paths))};
-        bytes += columns.join(separator).toUtf8() + "\r\n";
+        if (!write(columns.join(separator).toUtf8() + "\r\n"))
+            return false;
     }
-    return bytes;
+    return true;
 }
 }

@@ -61,6 +61,20 @@ Sur un hôte compatible, définissez `ARKITA_CUTLISTS_EXE` sur le chemin absolu 
 
 On a compatible host, set `ARKITA_CUTLISTS_EXE` to the EXE’s absolute path and restart Arkita. The Drawing menu shows “Cutlists cutting list…”. Generating a cut list leaves the source drawing untouched. The preview lets the user choose the CSV destination. For a scripted test, pass `--csv` followed by the output path. Closing the preview returns `0`. An error returns `1`.
 
+### Limites / Limits
+
+L’hôte dispose de cinq secondes pour écrire la demande et fermer le flux. Un dépassement renvoie le code `1` avec un diagnostic sur stderr. Les segments de sélection et les identifiants d’occurrences du modèle doivent comporter de 1 à 160 caractères ASCII parmi les lettres, chiffres, tirets et traits de soulignement.
+
+The host has five seconds to write the request and close the stream. A timeout returns exit code `1` with a diagnostic on stderr. Selection segments and model occurrence IDs must contain 1 to 160 ASCII letters, digits, hyphens or underscores.
+
+Le modèle est limité à 500 000 enregistrements à l’indexation. La génération dispose d’un budget distinct de 500 000 visites cumulées, y compris les pages et les parcours répétés de la même définition. La fiche est limitée à 1 048 576 unités UTF-16 avec des libellés de 512 unités au plus. Les avertissements sont limités à 200 lignes de 768 unités, résumé des omissions compris.
+
+The model is limited to 500,000 records at indexing. Report generation has a separate budget of 500,000 cumulative visits, including page reads and repeated scans of a shared definition. Report text is limited to 1,048,576 UTF-16 units with labels of up to 512 units. Warnings are limited to 200 lines of up to 768 units, including the omission summary.
+
+Les exports CSV et PDF sont plafonnés à 16 Mio pendant l’écriture, avec un maximum de 512 pages pour le PDF. Un PDF exige une destination `.pdf` distincte du dessin chargé, y compris si plusieurs chemins désignent ce dessin. Un export depuis un instantané transmis par Arkita doit utiliser un nouveau fichier, car la demande ne fournit pas le chemin du dessin. Un export refusé ne laisse pas de fichier partiel.
+
+CSV and PDF exports are capped at 16 MiB during writing, with a 512-page maximum for PDFs. A PDF requires a `.pdf` destination distinct from the open drawing, including when multiple paths identify that drawing. An export from an Arkita snapshot must use a new file because the request carries no source path. A rejected export leaves no partial destination file.
+
 ## Catalogue
 
 Le manifeste déclare une commande dans le menu Application et dans la barre du dessin. L’hôte compatible appelle le même EXE avec `--arkita-action cut-list` et transmet l’instantané précédent dans le champ `drawing` de la demande d’action. L’EXE s’exécute dans son propre processus et utilise le runtime Qt 6.12.0 fourni par l’hôte. Le profil de compilation `cmake-qt` requiert une VM de compilation avec MSVC x64, CMake, Ninja et Qt 6.12.0 disponibles hors ligne.
@@ -78,6 +92,6 @@ ctest --test-dir build/exe --output-on-failure
 windeployqt --release build/exe/ArkitaCutlists.exe
 ```
 
-Le test utilise `tests/fixtures/cabinet.arkt`, un meuble enregistré à l’aide du gestionnaire de documents d’Arkita. Il vérifie l’aperçu FR/EN, le lancement de l’EXE, les CSV, l’exclusion d’une pièce bicolore et le rejet d’un fichier tronqué.
+Le test utilise `tests/fixtures/cabinet.arkt`, un meuble enregistré à l’aide du gestionnaire de documents d’Arkita. Il vérifie l’aperçu FR/EN, le lancement de l’EXE, les exports CSV et PDF, le délai de lecture, les limites de génération et le refus d’un alias du dessin ouvert. Le script de compilation catalogue (`tools/build.ps1`) consigne la version des en-têtes et de la bibliothèque zlib utilisée par l’EXE dans `build/catalogue/zlib-version.txt`. La recette Windows x64 de la version 0.1.1 a mesuré zlib 1.3.2 (Qt) dans les deux cas, via `Qt6::ZlibPrivate`.
 
-The test uses `tests/fixtures/cabinet.arkt`, a cabinet saved with Arkita's document manager. It checks the French and English previews, the EXE invocation, CSV exports, exclusion of a two-material part and rejection of a truncated file.
+The test uses `tests/fixtures/cabinet.arkt`, a cabinet saved with Arkita's document manager. It checks the French and English previews, EXE invocation, CSV and PDF exports, the read deadline, report limits and rejection of an alias of the open drawing. The catalogue build script (`tools/build.ps1`) records the zlib header and runtime versions in `build/catalogue/zlib-version.txt`. The 0.1.1 Windows x64 release verification recorded zlib 1.3.2 (Qt) for both via `Qt6::ZlibPrivate`.

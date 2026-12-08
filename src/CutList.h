@@ -7,6 +7,8 @@
 #include <functional>
 #include <vector>
 
+class QIODevice;
+
 namespace cutlists {
 
 struct Row {
@@ -27,6 +29,6 @@ Report generate(const Inspect &inspect, const QStringList &selection, bool frenc
 Report generateForPaths(const Inspect &inspect, const QList<QStringList> &selection, bool french);
 QString dimension(qint64 value, bool french);
 QStringList headers(bool french);
-QByteArray csv(const Report &report, bool french);
+bool writeCsv(QIODevice &output, const Report &report, bool french);
 
 }

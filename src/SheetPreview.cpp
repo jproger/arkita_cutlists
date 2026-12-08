@@ -1,5 +1,6 @@
 #include "SheetPreview.h"
 #include "SheetLayout.h"
+#include "Export.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -12,7 +13,6 @@
 #include <QPainter>
 #include <QPdfWriter>
 #include <QPushButton>
-#include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QTableWidget>
@@ -81,7 +81,8 @@ protected:
 
 class Preview final : public QWidget {
 public:
-    Preview(const Report &report, bool french) : report_(report), french_(french) {
+    Preview(const Report &report, bool french, QString source)
+        : report_(report), french_(french), source_(std::move(source)) {
         auto *root = new QVBoxLayout(this);
         auto *settings = new QGroupBox(localized(french, "Panneau brut", "Stock sheet"), this);
         auto *form = new QFormLayout(settings);
@@ -192,7 +193,7 @@ private:
         status_->setText(unplaced.isEmpty() ? summary : summary + '\n' +
             localized(french_, "Vérifiez les dimensions ou le matériau des pièces : ", "Check dimensions or materials for: ") +
             unplaced.mid(0, 8).join(", ") + (unplaced.size() > 8 ? QStringLiteral("…") : QString{}));
-        status_->setToolTip(unplaced.join('\n').toHtmlEscaped().replace("\n", "<br>"));
+        status_->setToolTip(unplaced.mid(0, warningLimit).join('\n').toHtmlEscaped().replace("\n", "<br>"));
         pdf_->setEnabled(!plan_.sheets.empty());
         displaySheet();
     }
@@ -223,12 +224,16 @@ private:
         dialog.setDefaultSuffix("pdf");
         dialog.selectFile(localized(french_, "plan-de-coupe.pdf", "cutting-plan.pdf"));
         if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
-        QSaveFile output(dialog.selectedFiles().first());
-        if (!output.open(QIODevice::WriteOnly) || !writePdf(output) || !output.commit())
-            status_->setText(localized(french_, "Impossible d’enregistrer le PDF.", "Could not save the PDF."));
+        if (!saveExport(dialog.selectedFiles().first(), source_, u"pdf", [this](BoundedOutput &output) {
+                return writePdf(output);
+            }))
+            status_->setText(localized(french_,
+                "Choisissez un fichier .pdf distinct du plan ouvert et respectez les limites d’export.",
+                "Choose a .pdf file distinct from the open drawing and within the export limits."));
     }
 
-    bool writePdf(QIODevice &output) const {
+    bool writePdf(BoundedOutput &output) const {
+        if (std::ssize(plan_.sheets) > pdfPageLimit) return false;
         QPdfWriter pdf(&output);
         pdf.setTitle(localized(french_, "Plan de coupe", "Cutting plan"));
         pdf.setResolution(96);
@@ -240,8 +245,10 @@ private:
         auto font = painter.font();
         font.setPointSize(10);
         painter.setFont(font);
+        int pages = 1;
+        const auto nextPage = [&] { return !output.failed() && pages++ < pdfPageLimit && pdf.newPage(); };
         for (qsizetype i = 0; i < std::ssize(plan_.sheets); ++i) {
-            if (i > 0 && !pdf.newPage()) return false;
+            if (i > 0 && !nextPage()) return false;
             const auto &sheet = plan_.sheets[i];
             painter.setPen(Qt::black);
             painter.drawText(bounds.adjusted(0, 0, 0, -bounds.height() + 25), Qt::AlignLeft, title(sheet, stock_, i, french_));
@@ -254,7 +261,7 @@ private:
             painter.setPen(Qt::black);
             for (qsizetype pieceIndex = 0; pieceIndex < std::ssize(sheet.pieces); ++pieceIndex) {
                 if (pieceIndex > 0 && pieceIndex % maxLines == 0) {
-                    if (!pdf.newPage()) return false;
+                    if (!nextPage()) return false;
                     painter.drawText(QPointF(0, 16), title(sheet, stock_, i, french_));
                 }
                 const auto &piece = sheet.pieces[pieceIndex];
@@ -275,7 +282,7 @@ private:
             const auto perPage = qsizetype((bounds.height() - 70) / 18);
             if (perPage < 1) return false;
             if (i % perPage == 0) {
-                if (!pdf.newPage()) return false;
+                if (!nextPage()) return false;
                 painter.setPen(Qt::black);
                 painter.drawText(QPointF(0, 20), localized(french_, "Pièces non placées et points à vérifier",
                                                             "Unplaced parts and items to review"));
@@ -288,6 +295,7 @@ private:
 
     const Report &report_;
     bool french_;
+    const QString source_;
     Stock stock_{};
     Layout plan_;
     QDoubleSpinBox *length_, *width_, *kerf_, *trim_;
@@ -301,8 +309,8 @@ private:
 
 }
 
-QWidget *sheetPreview(const Report &report, bool french) {
-    return new Preview(report, french);
+QWidget *sheetPreview(const Report &report, bool french, const QString &source) {
+    return new Preview(report, french, source);
 }
 
 } // namespace cutlists

@@ -1,16 +1,15 @@
 #include "Preview.h"
 #include "SheetPreview.h"
+#include "Export.h"
 
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
-#include <QFileInfo>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTabWidget>
@@ -38,16 +37,12 @@ QString chooseModel(bool french) {
         tr(french, "Modèle Arkita (*.arkt)", "Arkita model (*.arkt)"));
 }
 
-bool saveCsv(const QString &path, const Report &report, bool french) {
-    if (QFileInfo(path).suffix().compare("csv", Qt::CaseInsensitive) != 0)
-        return false;
-    QSaveFile file(path);
-    const auto bytes = csv(report, french);
-    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
+bool saveCsv(const QString &path, const Report &report, bool french, const QString &source) {
+    return saveExport(path, source, u"csv", [&](QIODevice &file) { return writeCsv(file, report, french); });
 }
 
 namespace {
-void exportCsv(QDialog &preview, const Report &report, bool french) {
+void exportCsv(QDialog &preview, const Report &report, bool french, const QString &source) {
     QFileDialog picker(&preview, tr(french, "Exporter la fiche de débit", "Export cut list"),
                        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
                        tr(french, "Fichier CSV (*.csv)", "CSV file (*.csv)"));
@@ -60,7 +55,7 @@ void exportCsv(QDialog &preview, const Report &report, bool french) {
     if (picker.exec() != QDialog::Accepted || picker.selectedFiles().isEmpty())
         return;
 
-    if (!saveCsv(picker.selectedFiles().first(), report, french)) {
+    if (!saveCsv(picker.selectedFiles().first(), report, french, source)) {
         showMessage(&preview, tr(french, "Impossible d’enregistrer le fichier CSV.", "Could not save the CSV file."), french);
         return;
     }
@@ -70,7 +65,7 @@ void exportCsv(QDialog &preview, const Report &report, bool french) {
 
 }
 
-void showReport(const Report &report, bool french) {
+void showReport(const Report &report, bool french, const QString &source) {
     QDialog preview;
     preview.setObjectName("arkita_cutlists_preview");
     preview.setWindowTitle(title(french));
@@ -81,7 +76,7 @@ void showReport(const Report &report, bool french) {
     frame->addWidget(tabs);
     auto *parts = new QWidget(tabs);
     tabs->addTab(parts, tr(french, "Pièces", "Parts"));
-    tabs->addTab(sheetPreview(report, french), tr(french, "Plan de coupe", "Cutting plan"));
+    tabs->addTab(sheetPreview(report, french, source), tr(french, "Plan de coupe", "Cutting plan"));
     auto *layout = new QVBoxLayout(parts);
     if (report.rows.empty())
         layout->addWidget(new QLabel(tr(french, "Aucun panneau à exporter.", "No panels to export.")));
@@ -120,7 +115,7 @@ void showReport(const Report &report, bool french) {
     exportButton->setEnabled(!report.rows.empty());
     buttons->addButton(tr(french, "Fermer", "Close"), QDialogButtonBox::RejectRole);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &preview, &QDialog::reject);
-    QObject::connect(exportButton, &QPushButton::clicked, &preview, [&] { exportCsv(preview, report, french); });
+    QObject::connect(exportButton, &QPushButton::clicked, &preview, [&] { exportCsv(preview, report, french, source); });
     layout->addWidget(buttons);
     preview.exec();
 }
